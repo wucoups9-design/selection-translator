@@ -1,0 +1,20 @@
+.DS_Store
+.build/
+macos/SelectionTranslator
+macos/SelectionTranslator.app/
+SelectionTranslator.app/
+*.zip
+*.dSYM/
+*.log
+
+# Local/legacy copies kept outside the public source tree.
+macos/translation_tool/
+
+# Local packaging and sales drafts.
+xiaohongshu/
+docs/COMMERCIAL_STATUS.md
+docs/PRODUCT_COPY.md
+docs/RELEASE_CHECKLIST.md
+docs/README_PRODUCT.md
+extension/SELLING.md
+extension/STORE_LISTING.md

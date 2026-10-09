@@ -1,0 +1,48 @@
+{
+  "manifest_version": 3,
+  "name": "译选 · 英文即时翻译",
+  "version": "1.0.0",
+  "description": "选中英文后自动显示简体中文翻译，点击页面其他位置即可关闭。",
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "https://translate.googleapis.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "options_page": "options.html",
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "css": [
+        "content.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "译选：选中英文自动翻译",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png",
+      "128": "icons/128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "short_name": "译选",
+  "homepage_url": "https://github.com/wucoups9-design/selection-translator",
+  "minimum_chrome_version": "109"
+}

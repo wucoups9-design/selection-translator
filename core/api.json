@@ -1,0 +1,6 @@
+{
+  "name": "translation-core",
+  "endpoint": "http://127.0.0.1:8787/translate",
+  "request": {"text": "string", "targetLanguage": "zh-CN", "sourceLanguage": "auto"},
+  "response": {"translation": "string", "sourceLanguage": "string"}
+}

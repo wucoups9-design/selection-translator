@@ -1,0 +1,2 @@
+.selection-translator-card { position: fixed; z-index: 2147483647; max-width: 360px; min-width: 120px; padding: 11px 13px; border: 1px solid rgba(255,255,255,.12); border-radius: 10px; background: #202124; color: #fff; font: 14px/1.55 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; box-shadow: 0 5px 22px rgba(0,0,0,.32); }
+.selection-translator-copy { margin-top: 7px; border: 0; border-radius: 6px; padding: 4px 9px; color: #202124; background: #fff; cursor: pointer; }
