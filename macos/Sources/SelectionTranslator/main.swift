@@ -102,11 +102,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ]
         var request = URLRequest(url: components.url!)
         request.timeoutInterval = 8
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
         URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
-            guard let data, let array = try? JSONSerialization.jsonObject(with: data) as? [Any],
-                  let parts = array.first as? [[Any]] else { return }
-            let translation = parts.compactMap { $0.first as? String }.joined()
-            self?.log("translation response")
+            if let data,
+               let array = try? JSONSerialization.jsonObject(with: data) as? [Any],
+               let parts = array.first as? [[Any]] {
+                let translation = parts.compactMap { $0.first as? String }.joined()
+                if !translation.isEmpty {
+                    self?.log("translation response")
+                    DispatchQueue.main.async { self?.show(translation) }
+                    return
+                }
+            }
+            self?.log("google translation unavailable; using fallback")
+            self?.requestMyMemoryTranslation(text)
+        }.resume()
+    }
+
+    private func requestMyMemoryTranslation(_ text: String) {
+        var components = URLComponents(string: "https://api.mymemory.translated.net/get")!
+        components.queryItems = [
+            URLQueryItem(name: "q", value: text),
+            URLQueryItem(name: "langpair", value: "en|zh-CN")
+        ]
+        var request = URLRequest(url: components.url!)
+        request.timeoutInterval = 8
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
+            guard let data,
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let response = object["responseData"] as? [String: Any],
+                  let translation = response["translatedText"] as? String,
+                  !translation.isEmpty else {
+                self?.log("fallback translation unavailable")
+                DispatchQueue.main.async { self?.show("翻译暂时不可用，请检查网络后重试") }
+                return
+            }
+            self?.log("fallback translation response")
             DispatchQueue.main.async { self?.show(translation) }
         }.resume()
     }
@@ -148,6 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         view.isVerticallyResizable = false
         view.isHorizontallyResizable = false
         view.textContainer?.lineFragmentPadding = 0
+        view.textContainer?.lineBreakMode = .byCharWrapping
         view.textContainer?.containerSize = NSSize(width: width - 36, height: .greatestFiniteMagnitude)
         view.textContainer?.widthTracksTextView = true
         view.maxSize = NSSize(width: width - 36, height: .greatestFiniteMagnitude)
