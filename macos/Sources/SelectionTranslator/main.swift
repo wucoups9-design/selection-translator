@@ -15,6 +15,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastText = ""
     private var dragStart: NSPoint?
     private var dragApp: String?
+    private var currentTranslation: Task<Void, Never>?
+    private var selectionID = UUID()
+    private let permissionItem = NSMenuItem(title: "请打开辅助功能权限…", action: #selector(openPermissions), keyEquivalent: "")
+
+    @objc private func openPermissions() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let promptOptions = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -22,40 +29,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.title = "译"
         let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "选中文字自动翻译；图片拖动框选 OCR", action: nil, keyEquivalent: ""))
+        permissionItem.target = self
+        menu.addItem(permissionItem)
+        menu.addItem(NSMenuItem(title: LocalTranslation.enabled ? "本机翻译 · 英汉词典与 Ollama" : "选中文字自动翻译；图片拖动框选 OCR", action: nil, keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         status.menu = menu
+        updatePermission()
         timer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in self?.pollSelection() }
         NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
+            guard self?.panel?.frame.contains(NSEvent.mouseLocation) != true else { return }
+            self?.dismissTranslation()
             self?.dragStart = NSEvent.mouseLocation
             self?.dragApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         }
         NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] _ in self?.finishDrag() }
-        NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
-            guard let panel = self?.panel, !panel.frame.contains(NSEvent.mouseLocation) else { return }
-            panel.close(); self?.panel = nil
+    }
+
+    @discardableResult
+    private func updatePermission() -> Bool {
+        let trusted = AXIsProcessTrusted()
+        if permissionItem.isHidden != trusted || status.button?.title != (trusted ? "译" : "译!") {
+            permissionItem.isHidden = trusted
+            status.button?.title = trusted ? "译" : "译!"
+            log("trusted \(trusted)")
         }
+        return trusted
+    }
+
+    private func dismissTranslation() {
+        selectionID = UUID()
+        currentTranslation?.cancel()
+        currentTranslation = nil
+        panel?.close()
+        panel = nil
     }
 
     private func selectedText() -> String? {
-        log("selectedText")
         let system = AXUIElementCreateSystemWide()
-        log("trusted \(AXIsProcessTrusted())")
         var focused: CFTypeRef?
         let focusedStatus = AXUIElementCopyAttributeValue(system, "AXFocusedUIElement" as CFString, &focused)
-        log("focused status \(focusedStatus.rawValue)")
         guard focusedStatus == .success, let focused else { return nil }
         var value: CFTypeRef?
         let selectedStatus = AXUIElementCopyAttributeValue(focused as! AXUIElement, "AXSelectedText" as CFString, &value)
-        log("selected status \(selectedStatus.rawValue)")
         guard selectedStatus == .success, let text = value as? String else { return nil }
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
         return clean.isEmpty ? nil : clean
     }
 
     private func pollSelection() {
-        log("poll")
-        guard let text = selectedText(), text.count <= 2000, text != lastText else { return }
+        guard updatePermission(), NSEvent.pressedMouseButtons & 1 == 0 else { return }
+        guard let text = selectedText() else {
+            lastText = ""
+            return
+        }
+        guard text != lastText else { return }
+        dismissTranslation()
+        guard text.count <= 2000, text.range(of: "[A-Za-z]", options: .regularExpression) != nil else { return }
         log("selection detected")
         lastText = text
         requestTranslation(text)
@@ -66,6 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         dragStart = nil
         let end = NSEvent.mouseLocation
         let distance = hypot(end.x - start.x, end.y - start.y)
+        if distance > 18 { lastText = "" }
         guard distance > 18, selectedText() == nil, isImageFriendlyApp(dragApp) else { return }
         let rect = NSRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(end.x - start.x), height: abs(end.y - start.y))
         recognize(rect: rect)
@@ -80,11 +110,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let screenHeight = NSScreen.main?.frame.height else { return }
         let cgRect = CGRect(x: rect.minX, y: screenHeight - rect.maxY, width: rect.width, height: rect.height)
         guard let image = CGWindowListCreateImage(cgRect, .optionOnScreenOnly, kCGNullWindowID, [.bestResolution, .boundsIgnoreFraming]) else { return }
+        let id = selectionID
         let request = VNRecognizeTextRequest { [weak self] request, _ in
             let lines = (request.results as? [VNRecognizedTextObservation] ?? []).compactMap { $0.topCandidates(1).first?.string }
             let text = lines.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return }
-            DispatchQueue.main.async { self?.requestTranslation(text) }
+            guard text.count <= 2000, text.range(of: "[A-Za-z]", options: .regularExpression) != nil else { return }
+            DispatchQueue.main.async {
+                guard self?.selectionID == id else { return }
+                self?.requestTranslation(text)
+            }
         }
         request.recognitionLevel = .accurate
         request.recognitionLanguages = ["en-US"]
@@ -94,6 +128,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func requestTranslation(_ text: String) {
+        if LocalTranslation.enabled {
+            currentTranslation = Task { @MainActor [weak self] in
+                do {
+                    let result = try await LocalTranslation.translate(text)
+                    guard !Task.isCancelled else { return }
+                    self?.log("local translation response")
+                    self?.show(result)
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    self?.show("暂时无法在本机翻译。请确认 Ollama 已打开并装有 deepseek-r1:8b，然后重新划选。")
+                }
+            }
+            return
+        }
+        let id = selectionID
         log("translation request")
         var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
         components.queryItems = [
@@ -110,16 +159,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let translation = parts.compactMap { $0.first as? String }.joined()
                 if !translation.isEmpty {
                     self?.log("translation response")
-                    DispatchQueue.main.async { self?.show(translation) }
+                    DispatchQueue.main.async { if self?.selectionID == id { self?.show(translation) } }
                     return
                 }
             }
             self?.log("google translation unavailable; using fallback")
-            self?.requestMyMemoryTranslation(text)
+            DispatchQueue.main.async {
+                guard self?.selectionID == id else { return }
+                self?.requestMyMemoryTranslation(text, id: id)
+            }
         }.resume()
     }
 
-    private func requestMyMemoryTranslation(_ text: String) {
+    private func requestMyMemoryTranslation(_ text: String, id: UUID) {
         var components = URLComponents(string: "https://api.mymemory.translated.net/get")!
         components.queryItems = [
             URLQueryItem(name: "q", value: text),
@@ -131,15 +183,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         URLSession.shared.dataTask(with: request) { [weak self] data, _, _ in
             guard let data,
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  object["responseStatus"] as? Int == 200,
+                  object["quotaFinished"] as? Bool != true,
                   let response = object["responseData"] as? [String: Any],
                   let translation = response["translatedText"] as? String,
-                  !translation.isEmpty else {
+                  !translation.isEmpty, !translation.uppercased().contains("MYMEMORY WARNING") else {
                 self?.log("fallback translation unavailable")
-                DispatchQueue.main.async { self?.show("翻译暂时不可用，请检查网络后重试") }
+                DispatchQueue.main.async { if self?.selectionID == id { self?.show("在线翻译暂时不可用，请稍后重试") } }
                 return
             }
             self?.log("fallback translation response")
-            DispatchQueue.main.async { self?.show(translation) }
+            DispatchQueue.main.async { if self?.selectionID == id { self?.show(translation) } }
         }.resume()
     }
 

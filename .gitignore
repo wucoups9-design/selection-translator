@@ -2,6 +2,7 @@
 .build/
 macos/SelectionTranslator
 macos/SelectionTranslator.app/
+macos/译选.app/
 SelectionTranslator.app/
 *.zip
 *.dSYM/
