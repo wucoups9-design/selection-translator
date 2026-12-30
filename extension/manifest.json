@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "译选 · 英文即时翻译",
-  "version": "1.0.0",
-  "description": "选中英文后自动显示简体中文翻译，点击页面其他位置即可关闭。",
+  "version": "1.1.0",
+  "description": "拖选英文并松开，然后在正文内双击翻译。单击空白处关闭译文。",
   "permissions": [
     "storage"
   ],
@@ -28,7 +28,7 @@
     }
   ],
   "action": {
-    "default_title": "译选：选中英文自动翻译",
+    "default_title": "译选 · 拖选后双击翻译",
     "default_icon": {
       "16": "icons/16.png",
       "32": "icons/32.png",
