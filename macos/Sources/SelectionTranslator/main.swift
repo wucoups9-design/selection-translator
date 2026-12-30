@@ -1,5 +1,4 @@
 import Cocoa
-import ApplicationServices
 import Vision
 
 final class PopupPanel: NSPanel {
@@ -7,142 +6,286 @@ final class PopupPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    private func log(_ message: String) { let line = "\(Date()): " + message + "\n"; guard let data = line.data(using: .utf8) else { return }; let path = "/tmp/selection-translator.log"; if let handle = FileHandle(forWritingAtPath: path) { handle.seekToEndOfFile(); handle.write(data); try? handle.close() } else { FileManager.default.createFile(atPath: path, contents: data) } }
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    // Diagnostic stages only. No selected text, window title or translated content.
+    nonisolated private func log(_ message: String) {
+        let url = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Logs/SelectionTranslator.log")
+        if !FileManager.default.fileExists(atPath: url.path) {
+            FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
+        guard let f = try? FileHandle(forWritingTo: url) else { return }
+        defer { try? f.close() }
+        _ = try? f.seekToEnd()
+        try? f.write(contentsOf: Data("\(Date()) \(message)\n".utf8))
+    }
+
     private var status: NSStatusItem!
     private var panel: NSPanel?
-    private var timer: Timer?
-    private var lastText = ""
-    private var dragStart: NSPoint?
-    private var dragApp: String?
+    private let clicks = OutsideClickMonitor()
+    private let closeShortcut = CloseShortcut()
+    private var requestActive = false
+    private var owner: pid_t?
+    private var lastReader: NSRunningApplication?
+    private var focusReturnPID: pid_t?
+    private var displayedSelection: ServiceSelection?
     private var currentTranslation: Task<Void, Never>?
     private var selectionID = UUID()
-    private let permissionItem = NSMenuItem(title: "请打开辅助功能权限…", action: #selector(openPermissions), keyEquivalent: "")
+    private var busy = false {
+        didSet { status?.button?.title = busy ? "译…" : "译" }
+    }
 
-    @objc private func openPermissions() {
-        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+    // A service with no return value may activate its provider before or just
+    // after calling translateSelection. Keep the last real app for that handoff.
+    private var reader: NSRunningApplication? {
+        if let front = NSWorkspace.shared.frontmostApplication, !isProvider(front) { return front }
+        guard let lastReader, !lastReader.isTerminated else { return nil }
+        return lastReader
+    }
+
+    private func isProvider(_ app: NSRunningApplication) -> Bool {
+        app.processIdentifier == ProcessInfo.processInfo.processIdentifier
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let promptOptions = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        log("trusted startup \(AXIsProcessTrustedWithOptions(promptOptions))")
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         status.button?.title = "译"
+        status.button?.toolTip = "选中英文，按 Control + Z"
         let menu = NSMenu()
-        permissionItem.target = self
-        menu.addItem(permissionItem)
-        menu.addItem(NSMenuItem(title: LocalTranslation.enabled ? "本机翻译 · 英汉词典与 Ollama" : "选中文字自动翻译；图片拖动框选 OCR", action: nil, keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        menu.addItem(NSMenuItem(title: "选中英文后按快捷键，再按或点浮窗外收起", action: nil, keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Control + Z", action: nil, keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: LocalTranslation.enabled ? "本机翻译 · 英汉词典与 Ollama" : "在线翻译", action: nil, keyEquivalent: ""))
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "框选图片翻译…", action: #selector(captureRegion), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "关闭译文", action: #selector(closeCard), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出译选", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         status.menu = menu
-        updatePermission()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in self?.pollSelection() }
-        NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
-            guard self?.panel?.frame.contains(NSEvent.mouseLocation) != true else { return }
-            self?.dismissTranslation()
-            self?.dragStart = NSEvent.mouseLocation
-            self?.dragApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        }
-        NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] _ in self?.finishDrag() }
+        NSApp.servicesProvider = self
+        NSUpdateDynamicServices()
+        lastReader = reader
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(frontAppChanged), name: NSWorkspace.didActivateApplicationNotification,
+            object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(readerResigned), name: NSWorkspace.didDeactivateApplicationNotification,
+            object: nil)
+        log("service ready " + (LocalTranslation.enabled ? "local" : "online"))
     }
 
-    @discardableResult
-    private func updatePermission() -> Bool {
-        let trusted = AXIsProcessTrusted()
-        if permissionItem.isHidden != trusted || status.button?.title != (trusted ? "译" : "译!") {
-            permissionItem.isHidden = trusted
-            status.button?.title = trusted ? "译" : "译!"
-            log("trusted \(trusted)")
+    // The source application supplies a separate pasteboard for this invocation.
+    // No Accessibility prompt, general pasteboard or synthetic Cmd+C.
+    @objc(translateSelection:userData:error:)
+    func translateSelection(_ board: NSPasteboard, userData: String?,
+                            error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        let raw = ServiceSelection.read(board)
+        let pid = reader?.processIdentifier
+        log("service received")
+        let selection = ServiceSelection.parse(raw)
+        if selection.shouldClose(previous: displayedSelection, active: requestActive) {
+            let readerPID = pid ?? owner
+            dismiss("repeat service")
+            preserveReaderFocus(readerPID)
+            return
         }
-        return trusted
+        let token = beginRequest(owner: pid)
+        displayedSelection = selection
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.selectionID == token else { return }
+            self.translateInput(selection)
+        }
     }
 
-    private func dismissTranslation() {
+    private func translateInput(_ selection: ServiceSelection) {
+        switch selection {
+        case .english(let text): requestTranslation(text)
+        case .tooLong: show("选中的文字超过 2,000 字，请分段翻译。")
+        case .missing: show("没有读到英文。请重新选中文字，或从菜单栏的「译」选择「框选图片翻译」。")
+        }
+    }
+
+    private func beginRequest(owner: pid_t?) -> UUID {
+        invalidateRequest()
+        panel?.orderOut(nil)
+        self.owner = owner
+        requestActive = true
+        busy = true
+        let token = selectionID
+        clicks.start(frame: { [weak self] in
+            guard let panel = self?.panel, panel.isVisible else { return nil }
+            return panel.frame
+        }, dismiss: { [weak self] reason in
+            guard let self, self.selectionID == token else { return }
+            self.dismiss(reason)
+        })
+        updateCloseShortcut()
+        preserveReaderFocus(owner)
+        return token
+    }
+
+    @objc private func readerResigned(_ notification: Notification) {
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              !isProvider(app) else { return }
+        lastReader = app
+    }
+
+    @objc private func frontAppChanged(_ notification: Notification) {
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        else { return }
+        if !isProvider(app) {
+            lastReader = app
+            if app.processIdentifier != focusReturnPID { focusReturnPID = nil }
+        }
+        updateCloseShortcut()
+        restoreReaderIfNeeded()
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        restoreReaderIfNeeded()
+    }
+
+    private func preserveReaderFocus(_ pid: pid_t?) {
+        // Bound this to the service handoff. A later click on our menu must
+        // not activate a document the user has already left.
+        focusReturnPID = pid
+        let token = selectionID
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.selectionID == token else { return }
+            self.restoreReaderIfNeeded()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, self.selectionID == token else { return }
+            self.focusReturnPID = nil
+        }
+    }
+
+    private func restoreReaderIfNeeded() {
+        // Only yield our own activation. Never pull a user out of a third app.
+        guard let pid = focusReturnPID,
+              let front = NSWorkspace.shared.frontmostApplication, isProvider(front),
+              let app = NSRunningApplication(processIdentifier: pid),
+              !isProvider(app), !app.isTerminated, !app.isHidden else { return }
+        focusReturnPID = nil
+        let accepted: Bool
+        if #available(macOS 14.0, *) {
+            NSApp.yieldActivation(to: app)
+            accepted = app.activate(from: .current, options: [])
+        } else {
+            accepted = app.activate(options: [])
+        }
+        log(accepted ? "reader focus requested" : "reader focus request declined")
+    }
+
+    // Do not keep the close chord in unrelated applications after switching.
+    private func updateCloseShortcut() {
+        guard requestActive, let app = NSWorkspace.shared.frontmostApplication,
+              isProvider(app) || app.processIdentifier == owner,
+              !["com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty"].contains(app.bundleIdentifier ?? "")
+        else {
+            closeShortcut.disable()
+            return
+        }
+        guard !closeShortcut.registered else { return }
+        let token = selectionID
+        let result = closeShortcut.enable { [weak self] in
+            guard let self, self.selectionID == token, self.requestActive else { return }
+            self.dismiss("close shortcut")
+        }
+        if result == 0 { log("close shortcut ready") }
+        else { log("close shortcut unavailable \(result)") }
+    }
+
+    private func invalidateRequest() {
+        requestActive = false
+        focusReturnPID = nil
+        closeShortcut.disable()
+        clicks.stop()
+        owner = nil
+        displayedSelection = nil
+        busy = false
         selectionID = UUID()
         currentTranslation?.cancel()
         currentTranslation = nil
-        panel?.close()
+    }
+
+    @objc private func closeCard() { dismiss("button or menu") }
+
+    private func dismiss(_ reason: String) {
+        let wasActive = requestActive || panel != nil
+        invalidateRequest()
+        let oldPanel = panel
         panel = nil
+        oldPanel?.delegate = nil
+        oldPanel?.orderOut(nil)
+        oldPanel?.close()
+        if wasActive { log("card closed via " + reason) }
     }
 
-    private func selectedText() -> String? {
-        let system = AXUIElementCreateSystemWide()
-        var focused: CFTypeRef?
-        let focusedStatus = AXUIElementCopyAttributeValue(system, "AXFocusedUIElement" as CFString, &focused)
-        guard focusedStatus == .success, let focused else { return nil }
-        var value: CFTypeRef?
-        let selectedStatus = AXUIElementCopyAttributeValue(focused as! AXUIElement, "AXSelectedText" as CFString, &value)
-        guard selectedStatus == .success, let text = value as? String else { return nil }
-        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        return clean.isEmpty ? nil : clean
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window === panel else { return }
+        panel = nil
+        invalidateRequest()
+        log("card closed via window")
     }
 
-    private func pollSelection() {
-        guard updatePermission(), NSEvent.pressedMouseButtons & 1 == 0 else { return }
-        guard let text = selectedText() else {
-            lastText = ""
-            return
-        }
-        guard text != lastText else { return }
-        dismissTranslation()
-        guard text.count <= 2000, text.range(of: "[A-Za-z]", options: .regularExpression) != nil else { return }
-        log("selection detected")
-        lastText = text
-        requestTranslation(text)
+    func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        invalidateRequest()
+        closeShortcut.tearDown()
     }
 
-    private func finishDrag() {
-        guard let start = dragStart else { return }
-        dragStart = nil
-        let end = NSEvent.mouseLocation
-        let distance = hypot(end.x - start.x, end.y - start.y)
-        if distance > 18 { lastText = "" }
-        guard distance > 18, selectedText() == nil, isImageFriendlyApp(dragApp) else { return }
-        let rect = NSRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(end.x - start.x), height: abs(end.y - start.y))
-        recognize(rect: rect)
-    }
-
-    private func isImageFriendlyApp(_ bundle: String?) -> Bool {
-        guard let bundle else { return false }
-        return ["com.apple.Preview", "com.apple.finder", "com.apple.Photos", "com.apple.QuickLookUIService", "com.microsoft.Powerpoint"].contains(bundle)
-    }
-
-    private func recognize(rect: NSRect) {
-        guard let screenHeight = NSScreen.main?.frame.height else { return }
-        let cgRect = CGRect(x: rect.minX, y: screenHeight - rect.maxY, width: rect.width, height: rect.height)
-        guard let image = CGWindowListCreateImage(cgRect, .optionOnScreenOnly, kCGNullWindowID, [.bestResolution, .boundsIgnoreFraming]) else { return }
-        let id = selectionID
-        let request = VNRecognizeTextRequest { [weak self] request, _ in
-            let lines = (request.results as? [VNRecognizedTextObservation] ?? []).compactMap { $0.topCandidates(1).first?.string }
-            let text = lines.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard text.count <= 2000, text.range(of: "[A-Za-z]", options: .regularExpression) != nil else { return }
+    // Interactive selection starts only from the user's menu command. Escape cancels.
+    @objc private func captureRegion() {
+        closeCard()
+        let token = selectionID
+        let pid = reader?.processIdentifier
+        let capture = Process()
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let file = folder.appendingPathComponent("region.png")
+        capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        capture.arguments = ["-i", "-s", "-x", file.path]
+        capture.terminationHandler = { [weak self] task in
+            defer { try? FileManager.default.removeItem(at: folder) }
+            guard task.terminationStatus == 0, let data = try? Data(contentsOf: file) else { return }
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.recognitionLanguages = ["en-US"]
+            try? VNImageRequestHandler(data: data, options: [:]).perform([request])
+            let text = request.results?.compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
             DispatchQueue.main.async {
-                guard self?.selectionID == id else { return }
-                self?.requestTranslation(text)
+                guard let self, self.selectionID == token else { return }
+                _ = self.beginRequest(owner: pid)
+                self.translateInput(ServiceSelection.parse(text))
             }
         }
-        request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["en-US"]
-        DispatchQueue.global(qos: .userInitiated).async {
-            try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            try capture.run()
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            _ = beginRequest(owner: pid)
+            show("无法启动系统框选，请检查屏幕录制权限。")
         }
     }
 
     private func requestTranslation(_ text: String) {
+        busy = true
+        let id = selectionID
         if LocalTranslation.enabled {
             currentTranslation = Task { @MainActor [weak self] in
                 do {
                     let result = try await LocalTranslation.translate(text)
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self?.selectionID == id else { return }
                     self?.log("local translation response")
                     self?.show(result)
                 } catch {
-                    guard !Task.isCancelled else { return }
-                    self?.show("暂时无法在本机翻译。请确认 Ollama 已打开并装有 deepseek-r1:8b，然后重新划选。")
+                    guard !Task.isCancelled, self?.selectionID == id else { return }
+                    self?.show("暂时无法在本机翻译。请确认 Ollama 已打开并装有 deepseek-r1:8b，然后重新选中并按 Control + Z。")
                 }
             }
             return
         }
-        let id = selectionID
         log("translation request")
         var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
         components.queryItems = [
@@ -198,8 +341,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func show(_ text: String) {
-        log("show panel")
-        panel?.close()
+        guard requestActive else { return }
+        busy = false
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main!
         let margin: CGFloat = 20
@@ -214,10 +357,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if x + width > screen.frame.maxX - margin { x = screen.frame.maxX - width - margin }
         var y = mouse.y - height - 12
         if y < screen.frame.minY + margin { y = min(screen.frame.maxY - height - margin, mouse.y + 12) }
-        let p = PopupPanel(contentRect: NSRect(x: max(screen.frame.minX + margin, x), y: y, width: width, height: height), styleMask: [.titled, .nonactivatingPanel], backing: .buffered, defer: false)
+        let bounds = NSRect(x: max(screen.frame.minX + margin, x), y: y, width: width, height: height)
+        let p = panel ?? PopupPanel(contentRect: bounds, styleMask: [.titled, .closable, .nonactivatingPanel],
+                                    backing: .buffered, defer: false)
+        p.delegate = self
+        p.animationBehavior = .none
+        p.standardWindowButton(.closeButton)?.target = self
+        p.standardWindowButton(.closeButton)?.action = #selector(closeCard)
+        p.title = "译选  ·  Ctrl + Z 或点浮窗外收起"
         p.level = .floating
         p.isFloatingPanel = true
+        p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        p.hidesOnDeactivate = false
+        p.isReleasedWhenClosed = false
         p.hasShadow = true
+        p.setFrame(p.frameRect(forContentRect: bounds), display: false, animate: false)
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: width, height: height))
         scroll.hasVerticalScroller = contentHeight > height
         scroll.autohidesScrollers = true
@@ -240,13 +394,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         view.maxSize = NSSize(width: width - 36, height: .greatestFiniteMagnitude)
         scroll.documentView = view
         p.contentView = scroll
-        p.orderFrontRegardless()
         panel = p
+        p.orderFrontRegardless()
+        restoreReaderIfNeeded()
+        log("panel visible \(p.isVisible)")
     }
 }
 
-let application = NSApplication.shared
-let delegate = AppDelegate()
-application.delegate = delegate
-application.setActivationPolicy(.accessory)
-application.run()
+MainActor.assumeIsolated {
+    let application = NSApplication.shared
+    let delegate = AppDelegate()
+    application.delegate = delegate
+    application.setActivationPolicy(.accessory)
+    withExtendedLifetime(delegate) { application.run() }
+}
